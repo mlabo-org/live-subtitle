@@ -78,7 +78,7 @@ With Ollama, `gpt-oss:20b` (13 GB on disk, about 13.7 GB in memory) and `qwen3.8
 
 macOS 27.0.1 / Apple M1 Max (64 GB) / Ollama 0.35.0 / Claude Code 2.1.286 / Codex App Server 0.159.0 / Rust 1.95.0 / cmake 4.4.3 / Swift 6.4
 
-The built-in engine was verified with macOS 27.2.1 / cmake 4.5.0 / llama.cpp b12503.
+The built-in engine was verified with macOS 27.2.1 / cmake 4.5.1 / llama.cpp b13358 (with Gemma 4 26B QAT and Qwen4 35B A3B Q4_K_M).
 
 ## Build and run
 
@@ -126,7 +126,7 @@ If macOS asks for anything else (folder access and the like), just read the prom
 | You lost the band | A hairline frame always marks its edges, and for the first 10 seconds that frame blinks yellow. Click the band to focus it, then press Esc or the restore button to return to the normal window. Esc works only while the band has focus |
 | Claude sign-in does not finish | If the browser flow does not complete by itself, run `claude auth login` in a terminal (the Claude sign-in action itself was not verified on the author's Mac) |
 | The app ended unexpectedly | Look at `~/Library/Application Support/LiveSubtitle/crash.log` (panics and termination signals) and at `live-subtitle-*.ips` in `~/Library/Logs/DiagnosticReports/` (macOS crash reports). An exit caused by stopping the app during other work leaves a record too |
-| A red "内蔵エンジンのモデル（…）がまだ無い" (the built-in engine has no model yet) appears | Press the "Download" button beside it (about 14.4 GB). To use another GGUF, use "Choose a GGUF file…" in Settings |
+| A red "内蔵エンジンのモデル（…）がまだ無い" (the built-in engine has no model yet) appears | Press the "Download" button beside it (about 14.4 GB). To use GGUF models in another folder, add that folder under Settings → Translation → Model folders, then select the model from the top-row menu |
 | A red "llama-server が起動できなかった" (the server could not start) appears | It is followed by the first error the server wrote (all of its output is in `~/Library/Application Support/LiveSubtitle/llama-server.log`). Usually the chosen GGUF is in a form llama.cpp cannot read, is broken, or there is not enough memory. Go back to the recommended model in Settings |
 | `codesign` fails | It fails when the build happens inside an iCloud-synced folder such as `~/Desktop`. `scripts/bundle.sh` builds in a temporary directory, so build through the script |
 
@@ -165,9 +165,10 @@ The app can translate locally by itself, without Ollama or anything else. The ll
   - the Hugging Face cache (`~/.cache/huggingface/hub`, or where `HF_HUB_CACHE` or `HF_HOME` point); current llama.cpp builds fetch into it too
   - Ollama's models (`~/.ollama/models`, or where `OLLAMA_MODELS` points), for a model pulled from Hugging Face with Ollama
   - LM Studio's folder (`~/.lmstudio/models`, and `~/.cache/lm-studio/models` of earlier versions) and llama.cpp's earlier cache (`~/Library/Caches/llama.cpp`, or where `LLAMA_CACHE` points)
-- The Hugging Face cache and Ollama name a file after the hash (SHA-256) of its content, so the name tells that it is the same file. In LM Studio and the like the file is looked for by name. A models folder moved inside LM Studio is not found (use "Choose a GGUF file…" below).
+  - any extra folders you add under Settings → Translation → Model folders (manual path entry with `~`, folder picker, or one-click suggested folders discovered on your Mac and common locations such as `~/Models`; multiple folders supported, scanned recursively, read-only)
+- The Hugging Face cache and Ollama name a file after the hash (SHA-256) of its content, so the name tells that it is the same file. In LM Studio, custom folders and the like the file is looked for by name. If you keep GGUF models in another folder (such as a moved LM Studio directory or another local LLM app's model folder), add that folder under Settings → Translation → Model folders.
 - Without one, the window shows a "Download (14.4 GB)" button, which fetches the model into `~/Library/Application Support/LiveSubtitle/`. A stopped download continues where it left off when the button is pressed again. When it ends, the size and the checksum (SHA-256) are checked, and a file that does not match is not used.
-- To use another model, choose it from the menu in Settings. Beside the recommended model it lists the GGUF files (1 GB or larger) found in the places above, under the name their tool gives them (for example `Ollama: hf.co/…:Q6_K`). "Search again" looks once more. A GGUF somewhere the menu does not cover is picked with "Choose a GGUF file…".
+- To choose a model, open the model drop-down in the top row. Beside the recommended model it lists the GGUF files (1 GB or larger, excluding `mmproj` projectors and secondary split shards) found in the default locations and your added folders, with their source and size (for example `Ollama: hf.co/…:Q6_K`). Use "Refresh models" in Settings to rescan after adding files.
 - The other models in the menu are untested, for loading and for quality. One that does not load shows the reason in red.
   - A GGUF that Ollama pulled from Hugging Face (`hf.co/…`) was tried once: it loaded and translated.
   - Some models Ollama distributes itself do not load (`gpt-oss:20b` failed with "unknown model architecture: 'gptoss'", being in Ollama's own format).

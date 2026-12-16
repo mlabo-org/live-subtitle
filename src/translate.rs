@@ -66,6 +66,8 @@ pub struct TranslateSettings {
     pub ollama_model: String,
     /// A GGUF file the user chose for the built-in engine; `None` means the recommended model.
     pub builtin_model: Option<PathBuf>,
+    /// Additional folders to scan for GGUF models for the built-in engine (user-configurable, multiple allowed).
+    pub builtin_model_dirs: Vec<PathBuf>,
     pub claude_model: String,
     /// A model id from Codex's `model/list`. The default is a light model: translation takes seconds with any
     /// of them, and the heavier ones take longer.
@@ -82,6 +84,7 @@ impl Default for TranslateSettings {
             engine: Engine::Builtin,
             ollama_model: "gemma4:26b-mlx".into(),
             builtin_model: None,
+            builtin_model_dirs: Vec::new(),
             claude_model: CLAUDE_MODELS[0].0.into(),
             codex_model: "gpt-5.6-luna".into(),
             codex_effort: "low".into(),
@@ -254,9 +257,12 @@ pub fn translate(
     let t = settings;
     let out = match t.engine {
         Engine::Ollama => ollama(&t.ollama_model, &system_prompt(&t.target, lang, context), text)?,
-        Engine::Builtin => {
-            crate::builtin::translate(t.builtin_model.as_deref(), &system_prompt(&t.target, lang, context), text)?
-        }
+        Engine::Builtin => crate::builtin::translate(
+            t.builtin_model.as_deref(),
+            &t.builtin_model_dirs,
+            &system_prompt(&t.target, lang, context),
+            text,
+        )?,
         Engine::Claude => crate::claude::translate(&t.claude_model, &t.target, context, lang, text)?,
         Engine::Codex => crate::codex::translate(&t.codex_model, &t.codex_effort, &t.target, context, lang, text)?,
         Engine::Off => return Ok(text.to_string()),
@@ -289,7 +295,11 @@ pub fn warm_up(settings: &TranslateSettings) -> Result<(), String> {
             let _ = ollama_request(&settings.ollama_model, &system_prompt(&settings.target, "en", &[]), "Hello.");
         }
         Engine::Builtin => {
-            crate::builtin::warm_up(settings.builtin_model.as_deref(), &system_prompt(&settings.target, "en", &[]))?;
+            crate::builtin::warm_up(
+                settings.builtin_model.as_deref(),
+                &settings.builtin_model_dirs,
+                &system_prompt(&settings.target, "en", &[]),
+            )?;
         }
         Engine::Codex => {
             let _ = translate(settings, "Hello.", "en", &[]);

@@ -49,11 +49,24 @@ struct Stores {
     hugging_face: PathBuf,
     /// Ollama's models: `manifests/` name the blobs of each model, and a blob is named `sha256-<digest>`.
     ollama: PathBuf,
-    /// Folders that hold model files under their own names: the tool, and its folder.
-    folders: Vec<(&'static str, PathBuf)>,
+    /// Folders that hold model files under their own names: the source label, and its folder.
+    folders: Vec<(String, PathBuf)>,
 }
 
-fn stores() -> Stores {
+/// A short, readable label for a user-added folder: uses `~` for the home directory and keeps up to the last
+/// two path components so separate folders sharing a leaf name (such as `Models`) remain distinguishable.
+fn extra_folder_label(folder: &Path) -> String {
+    let shown = crate::history::display_dir(folder);
+    let trimmed = shown.trim_start_matches("~/").trim_start_matches('/');
+    let parts: Vec<&str> = trimmed.split('/').filter(|part| !part.is_empty()).collect();
+    match parts.as_slice() {
+        [] => shown,
+        [only] => (*only).to_string(),
+        [.., parent, leaf] => format!("{parent}/{leaf}"),
+    }
+}
+
+fn stores(extra_dirs: &[PathBuf]) -> Stores {
     let home = home();
     let hugging_face = match (std::env::var_os("HF_HUB_CACHE"), std::env::var_os("HF_HOME")) {
         (Some(dir), _) => dir.into(),
@@ -64,11 +77,14 @@ fn stores() -> Stores {
     // LM Studio's folder, and the one its earlier versions used; llama.cpp's own cache from before it shared
     // the Hugging Face one.
     let llama_cpp = std::env::var_os("LLAMA_CACHE").map_or_else(|| home.join("Library/Caches/llama.cpp"), PathBuf::from);
-    let folders = vec![
-        ("LM Studio", home.join(".lmstudio/models")),
-        ("LM Studio", home.join(".cache/lm-studio/models")),
-        ("llama.cpp", llama_cpp),
+    let mut folders = vec![
+        ("LM Studio".to_string(), home.join(".lmstudio/models")),
+        ("LM Studio".to_string(), home.join(".cache/lm-studio/models")),
+        ("llama.cpp".to_string(), llama_cpp),
     ];
+    for dir in extra_dirs {
+        folders.push((extra_folder_label(dir), dir.clone()));
+    }
     Stores { app: data_dir(), hugging_face, ollama, folders }
 }
 
@@ -122,29 +138,30 @@ fn find_model_file(model: &ModelFile, stores: &Stores) -> Option<PathBuf> {
     found
 }
 
-/// Where the recommended model was last found, and when it was last looked for: the window asks every frame,
-/// and the folders are not walked again for each one.
-static RECOMMENDED_AT: Mutex<(Option<PathBuf>, Option<Instant>)> = Mutex::new((None, None));
+/// Where the recommended model was last found, for which extra folders, and when it was last looked for:
+/// the window asks every frame, and the folders are not walked again for each one.
+static RECOMMENDED_AT: Mutex<(Vec<PathBuf>, Option<PathBuf>, Option<Instant>)> = Mutex::new((Vec::new(), None, None));
 
-fn recommended_model() -> Option<PathBuf> {
+fn recommended_model(extra_dirs: &[PathBuf]) -> Option<PathBuf> {
     let mut known = RECOMMENDED_AT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if known.0.as_deref().is_some_and(|path| has_size(path, RECOMMENDED.size)) {
-        return known.0.clone();
+    let same_dirs = known.0.as_slice() == extra_dirs;
+    if same_dirs && known.1.as_deref().is_some_and(|path| has_size(path, RECOMMENDED.size)) {
+        return known.1.clone();
     }
-    if known.1.is_some_and(|searched| searched.elapsed() < Duration::from_secs(2)) {
+    if same_dirs && known.2.is_some_and(|searched| searched.elapsed() < Duration::from_secs(2)) {
         return None;
     }
-    *known = (find_model_file(&RECOMMENDED, &stores()), Some(Instant::now()));
-    known.0.clone()
+    *known = (extra_dirs.to_vec(), find_model_file(&RECOMMENDED, &stores(extra_dirs)), Some(Instant::now()));
+    known.1.clone()
 }
 
 /// The model file the engine would load: the file the user chose, else the recommended model wherever a
 /// complete copy of it is found.
-pub fn model(chosen: Option<&Path>) -> Result<PathBuf, String> {
+pub fn model(chosen: Option<&Path>, extra_dirs: &[PathBuf]) -> Result<PathBuf, String> {
     if let Some(path) = chosen {
         return if path.is_file() { Ok(path.to_path_buf()) } else { Err(format!("選んだモデルが無い: {}", path.display())) };
     }
-    recommended_model().ok_or_else(|| format!("内蔵エンジンのモデル（{}）がまだ無い", RECOMMENDED.file))
+    recommended_model(extra_dirs).ok_or_else(|| format!("内蔵エンジンのモデル（{}）がまだ無い", RECOMMENDED.file))
 }
 
 /// A model file found on this Mac that the user may choose instead of the recommended one.
@@ -162,6 +179,25 @@ const SMALLEST_MODEL: u64 = 1_000_000_000;
 fn is_gguf(path: &Path) -> bool {
     let mut magic = [0u8; 4];
     std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut magic)).is_ok() && &magic == b"GGUF"
+}
+
+/// True for shard 2+ of a split GGUF (`model-00002-of-00003.gguf`): llama-server opens shard 1 and reads the
+/// remaining shards itself, whereas starting on shard 2 fails.
+fn is_secondary_split_gguf(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".gguf") else {
+        return false;
+    };
+    let Some((rest, total)) = stem.rsplit_once("-of-") else {
+        return false;
+    };
+    let Some((_, index)) = rest.rsplit_once('-') else {
+        return false;
+    };
+    !index.is_empty()
+        && !total.is_empty()
+        && index.bytes().all(|b| b.is_ascii_digit())
+        && total.bytes().all(|b| b.is_ascii_digit())
+        && index.parse::<u32>().is_ok_and(|n| n > 1)
 }
 
 /// The GGUF models Ollama holds, under the names Ollama gives them. Its MLX models are not GGUF files and are
@@ -207,18 +243,25 @@ fn ollama_models(ollama: &Path) -> Vec<Found> {
 }
 
 /// The GGUF models on this Mac other than the recommended one, for the user to choose from: what Ollama holds,
-/// and the `.gguf` files in the other tools' folders, the Hugging Face cache and the app's own folder.
+/// and the `.gguf` files in the other tools' folders, user-added folders, the Hugging Face cache and the app's
+/// own folder.
 fn other_models(model: &ModelFile, stores: &Stores) -> Vec<Found> {
     let mut found = ollama_models(&stores.ollama);
     let folders = stores
         .folders
         .iter()
-        .map(|(tool, folder)| (*tool, folder.as_path()))
+        .map(|(tool, folder)| (tool.as_str(), folder.as_path()))
         .chain([("Hugging Face", stores.hugging_face.as_path()), ("Live Subtitle", stores.app.as_path())]);
     for (tool, folder) in folders {
         each_file(folder, FOLDER_DEPTH, &mut |path, size| {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            if size < SMALLEST_MODEL || !name.ends_with(".gguf") || name.contains("mmproj") {
+            let lower = name.to_ascii_lowercase();
+            if size < SMALLEST_MODEL
+                || !lower.ends_with(".gguf")
+                || lower.contains("mmproj")
+                || is_secondary_split_gguf(&lower)
+                || !is_gguf(path)
+            {
                 return;
             }
             // A Hugging Face path is models--<publisher>--<repository>/snapshots/<revision>/<file>.
@@ -250,10 +293,123 @@ fn other_models(model: &ModelFile, stores: &Stores) -> Vec<Found> {
     found
 }
 
-/// Looks through the stores for models to offer beside the recommended one. It reads folders, so the window
-/// runs it off its own thread.
-pub fn discover() -> Vec<Found> {
-    other_models(&RECOMMENDED, &stores())
+/// Looks through the stores and user-added folders for models to offer beside the recommended one. It reads
+/// folders, so the window runs it off its own thread.
+pub fn discover(extra_dirs: &[PathBuf]) -> Vec<Found> {
+    other_models(&RECOMMENDED, &stores(extra_dirs))
+}
+
+/// A folder found on this Mac that already holds GGUF models and is not yet registered, offered as a one-click
+/// suggestion in Settings without hardcoding any third-party application name.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SuggestedDir {
+    pub path: PathBuf,
+    pub count: usize,
+}
+
+/// Expands a leading `~` (and trims whitespace and surrounding quotes from pasted paths).
+pub fn expand_tilde(raw: &str) -> PathBuf {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'').trim();
+    if trimmed == "~" {
+        return home();
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        return home().join(rest);
+    }
+    PathBuf::from(trimmed)
+}
+
+/// Common generic folders offered as one-click presets in Settings. They are not probed on disk until the user
+/// clicks one, so macOS folder-access prompts (TCC) are never triggered unsolicited.
+pub fn common_dir_presets() -> Vec<PathBuf> {
+    let home = home();
+    if home.as_os_str().is_empty() {
+        return Vec::new();
+    }
+    vec![home.join("Models"), home.join("Documents/Models"), home.join("Downloads")]
+}
+
+fn canonical_or_self(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn is_covered_by(candidate: &Path, covered: &[PathBuf]) -> bool {
+    let real = canonical_or_self(candidate);
+    covered.iter().any(|dir| real == *dir || real.starts_with(dir))
+}
+
+/// Scans non-TCC roots (`~/Library/Application Support`, `~/Models`, `~/models`, `~/LLMs`) for folders holding
+/// valid GGUF models (>= 1 GB, excluding `mmproj` and secondary split shards) that are not already covered by
+/// the default stores or `existing`.
+fn suggest_dirs_in(app_support: &Path, flat_roots: &[PathBuf], stores: &Stores, existing: &[PathBuf]) -> Vec<SuggestedDir> {
+    let mut covered: Vec<PathBuf> = existing.iter().map(|d| canonical_or_self(d)).collect();
+    covered.push(canonical_or_self(&stores.app));
+    covered.push(canonical_or_self(&stores.hugging_face));
+    covered.push(canonical_or_self(&stores.ollama));
+    for (_, folder) in &stores.folders {
+        covered.push(canonical_or_self(folder));
+    }
+
+    let mut counts: std::collections::BTreeMap<PathBuf, usize> = std::collections::BTreeMap::new();
+    let is_valid_gguf = |path: &Path, size: u64| {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let lower = name.to_ascii_lowercase();
+        size >= SMALLEST_MODEL
+            && lower.ends_with(".gguf")
+            && !lower.contains("mmproj")
+            && !is_secondary_split_gguf(&lower)
+            && is_gguf(path)
+    };
+
+    // Under Application Support, roll up nested per-model folders (e.g. `App/Models/qwen4/qwen4.gguf` ->
+    // `App/Models`) while keeping a direct `App/file.gguf` grouped at `App`.
+    each_file(app_support, 4, &mut |path, size| {
+        if !is_valid_gguf(path, size) {
+            return;
+        }
+        let Ok(rel) = path.strip_prefix(app_support) else {
+            return;
+        };
+        let mut comps = rel.components();
+        let Some(first) = comps.next() else {
+            return;
+        };
+        let second = comps.next();
+        let third = comps.next();
+        let group = match (second, third) {
+            (Some(sub), Some(_)) => app_support.join(first).join(sub),
+            _ => app_support.join(first),
+        };
+        if !is_covered_by(&group, &covered) {
+            *counts.entry(group).or_insert(0) += 1;
+        }
+    });
+
+    for root in flat_roots {
+        if is_covered_by(root, &covered) {
+            continue;
+        }
+        each_file(root, 3, &mut |path, size| {
+            if is_valid_gguf(path, size) {
+                *counts.entry(root.clone()).or_insert(0) += 1;
+            }
+        });
+    }
+
+    let mut out: Vec<SuggestedDir> = counts.into_iter().map(|(path, count)| SuggestedDir { path, count }).collect();
+    out.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.path.cmp(&b.path)));
+    out
+}
+
+/// Looks in non-TCC locations for folders that already hold GGUF models, for one-click addition in Settings.
+pub fn suggest_dirs(existing: &[PathBuf]) -> Vec<SuggestedDir> {
+    let home = home();
+    if home.as_os_str().is_empty() {
+        return Vec::new();
+    }
+    let app_support = home.join("Library/Application Support");
+    let flat_roots = vec![home.join("Models"), home.join("models"), home.join("LLMs")];
+    suggest_dirs_in(&app_support, &flat_roots, &stores(existing), existing)
 }
 
 /// The server binary: beside the app's own executable, where `scripts/bundle.sh` puts it.
@@ -498,15 +654,15 @@ fn request(port: u16, system: &str, text: &str) -> Result<String, String> {
 }
 
 /// Translates one line, giving up when the lines ahead of it take longer than `QUEUE_LIMIT`.
-pub fn translate(chosen: Option<&Path>, system: &str, text: &str) -> Result<String, String> {
-    let port = ensure_started(&model(chosen)?, false)?;
+pub fn translate(chosen: Option<&Path>, extra_dirs: &[PathBuf], system: &str, text: &str) -> Result<String, String> {
+    let port = ensure_started(&model(chosen, extra_dirs)?, false)?;
     let _turn = lock_within(&TURN, QUEUE_LIMIT)?;
     request(port, system, text)
 }
 
 /// Starts the server and runs one line through it, so the first subtitle does not wait for the model to load.
-pub fn warm_up(chosen: Option<&Path>, system: &str) -> Result<(), String> {
-    let port = ensure_started(&model(chosen)?, true)?;
+pub fn warm_up(chosen: Option<&Path>, extra_dirs: &[PathBuf], system: &str) -> Result<(), String> {
+    let port = ensure_started(&model(chosen, extra_dirs)?, true)?;
     let _turn = TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     request(port, system, "Hello.").map(|_| ())
 }
@@ -741,7 +897,7 @@ mod tests {
             app: dir.join("app"),
             hugging_face: dir.join("hub"),
             ollama: dir.join("ollama"),
-            folders: vec![("LM Studio", dir.join("lmstudio"))],
+            folders: vec![("LM Studio".to_string(), dir.join("lmstudio"))],
         }
     }
 
@@ -814,7 +970,95 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// What the server wrote when it was given a model in Ollama's own format (`gpt-oss:20b`).
+    #[test]
+    fn user_added_folders_are_scanned_recursively_filtered_and_deduplicated() {
+        let dir = scratch("extra-dirs");
+        let custom_a = dir.join("Alpha/Models");
+        let custom_b = dir.join("Beta/Models");
+        let mut stores = stores_in(&dir);
+        stores.folders.push((extra_folder_label(&custom_a), custom_a.clone()));
+        stores.folders.push((extra_folder_label(&custom_b), custom_b.clone()));
+        // Adding the same folder twice must not produce duplicate entries.
+        stores.folders.push((extra_folder_label(&custom_a), custom_a.clone()));
+
+        let model = ModelFile { size: SMALLEST_MODEL, ..MODEL };
+        let big_gguf = |path: PathBuf| {
+            put(&path, b"GGUF");
+            std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(SMALLEST_MODEL).unwrap();
+            path
+        };
+        let big_junk = |path: PathBuf| {
+            put(&path, b"NOT!");
+            std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(SMALLEST_MODEL).unwrap();
+            path
+        };
+
+        // Nested model + uppercase MMPROJ + non-GGUF junk + split GGUF (shard 1 kept, shard 2 skipped).
+        let qwen = big_gguf(custom_a.join("qwen4/qwen4-35b.gguf"));
+        big_gguf(custom_a.join("qwen4/MMPROJ-qwen4.gguf"));
+        big_junk(custom_a.join("broken.gguf"));
+        let split1 = big_gguf(custom_b.join("big/big-00001-of-00002.gguf"));
+        big_gguf(custom_b.join("big/big-00002-of-00002.gguf"));
+        // Recommended model placed in a user-added folder is found by find_model_file and not listed twice.
+        let rec = big_gguf(custom_b.join("recommended/model-q4.gguf"));
+        assert_eq!(find_model_file(&model, &stores), Some(rec));
+
+        let found: Vec<(String, PathBuf)> = other_models(&model, &stores).into_iter().map(|f| (f.label, f.path)).collect();
+        assert_eq!(
+            found,
+            [
+                ("Alpha/Models: qwen4-35b.gguf".to_string(), qwen),
+                ("Beta/Models: big-00001-of-00002.gguf".to_string(), split1),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn suggest_dirs_groups_nested_app_support_models_and_skips_covered_dirs() {
+        let dir = scratch("suggest-dirs");
+        let app_support = dir.join("Application Support");
+        let flat_models = dir.join("Models");
+        let mut stores = stores_in(&dir);
+        stores.app = app_support.join("LiveSubtitle");
+
+        let big_gguf = |path: PathBuf| {
+            put(&path, b"GGUF");
+            std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(SMALLEST_MODEL).unwrap();
+            path
+        };
+
+        // Already covered default app folder is ignored.
+        big_gguf(stores.app.join("gemma-4.gguf"));
+        // Two nested models under an app's Models folder roll up into one suggestion with count 2.
+        big_gguf(app_support.join("SomeApp/Models/qwen4/qwen4.gguf"));
+        big_gguf(app_support.join("SomeApp/Models/qwen4/mmproj.gguf"));
+        big_gguf(app_support.join("SomeApp/Models/gemma/gemma.gguf"));
+        // One model in ~/Models rolls up to ~/Models with count 1.
+        big_gguf(flat_models.join("custom.gguf"));
+
+        let suggested = suggest_dirs_in(&app_support, &[flat_models.clone()], &stores, &[]);
+        assert_eq!(
+            suggested,
+            vec![
+                SuggestedDir { path: app_support.join("SomeApp/Models"), count: 2 },
+                SuggestedDir { path: flat_models.clone(), count: 1 },
+            ]
+        );
+
+        // Once SomeApp/Models is added, it no longer appears in suggestions.
+        let after = suggest_dirs_in(&app_support, &[flat_models.clone()], &stores, &[app_support.join("SomeApp/Models")]);
+        assert_eq!(after, vec![SuggestedDir { path: flat_models, count: 1 }]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn expand_tilde_handles_home_quotes_and_absolute_paths() {
+        let home = home();
+        assert_eq!(expand_tilde(" ~/Models "), home.join("Models"));
+        assert_eq!(expand_tilde("\"~/Library/Application Support/Foo\""), home.join("Library/Application Support/Foo"));
+        assert_eq!(expand_tilde("/Volumes/SSD/Models"), PathBuf::from("/Volumes/SSD/Models"));
+    }
     #[test]
     fn the_reason_a_model_did_not_load_is_the_first_error_the_server_wrote() {
         let log = "0.00.000.070 I srv  llama_server: initializing ...\n\
@@ -859,13 +1103,13 @@ mod tests {
     #[test]
     #[ignore = "needs llama-server and the 14 GB model"]
     fn the_real_server_translates_stops_and_orphans_are_reaped() {
-        let model = model(None).unwrap();
+        let model = model(None, &[]).unwrap();
         let system = crate::translate::system_prompt("ja", "en", &[]);
-        warm_up(None, &system).unwrap();
+        warm_up(None, &[], &system).unwrap();
         let pid = server().as_ref().unwrap().child.id();
         let recorded = std::fs::read_to_string(pid_file()).unwrap();
         assert!(recorded.starts_with(&format!("{pid}\n")), "{recorded}");
-        let japanese = translate(None, &system, "Okay so today we're making a really simple tomato sauce.").unwrap();
+        let japanese = translate(None, &[], &system, "Okay so today we're making a really simple tomato sauce.").unwrap();
         assert!(japanese.contains("トマトソース") && japanese.ends_with('。'), "{japanese}");
         // The same model again reuses the running server.
         assert_eq!(ensure_started(&model, false).unwrap(), server().as_ref().unwrap().port);
@@ -877,9 +1121,9 @@ mod tests {
 
         // A stop while the model loads wins: the warm-up gives up, and a line that was waiting for the load
         // does not start the server again.
-        let loading = std::thread::spawn(move || warm_up(None, &crate::translate::system_prompt("ja", "en", &[])));
+        let loading = std::thread::spawn(move || warm_up(None, &[], &crate::translate::system_prompt("ja", "en", &[])));
         std::thread::sleep(Duration::from_millis(150));
-        let waiting = std::thread::spawn(|| translate(None, "Translate into Japanese.", "Hello."));
+        let waiting = std::thread::spawn(|| translate(None, &[], "Translate into Japanese.", "Hello."));
         std::thread::sleep(Duration::from_millis(150));
         let pid = server().as_ref().expect("the server was started").child.id();
         stop();
@@ -889,10 +1133,10 @@ mod tests {
         let alive = Command::new("/bin/kill").args(["-0", &pid.to_string()]).stderr(Stdio::null()).status().unwrap();
         assert!(!alive.success(), "the server came back after the stop");
         // Freeing memory, unlike a stop, lets the next line load the model again.
-        warm_up(None, &system).unwrap();
+        warm_up(None, &[], &system).unwrap();
         release();
         assert!(server().is_none());
-        assert!(translate(None, &system, "Good morning.").is_ok() && server().is_some());
+        assert!(translate(None, &[], &system, "Good morning.").is_ok() && server().is_some());
         stop();
 
         // A server whose app is gone (its parent is launchd) and that the pid file names is killed at launch.
@@ -920,7 +1164,7 @@ mod tests {
         let dir = scratch("real-host");
         let destination = dir.join(RECOMMENDED.file);
         let part = dir.join(format!("{}.part", RECOMMENDED.file));
-        std::fs::copy(model(None).unwrap(), &part).unwrap();
+        std::fs::copy(model(None, &[]).unwrap(), &part).unwrap();
         std::fs::OpenOptions::new().write(true).open(&part).unwrap().set_len(RECOMMENDED.size - 1024).unwrap();
         let progress = progress();
         fetch(&recommended_url(), &destination, RECOMMENDED.size, RECOMMENDED.sha256, &progress, &|| {}).unwrap();

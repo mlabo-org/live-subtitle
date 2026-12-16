@@ -6,8 +6,8 @@
 set -euo pipefail
 
 # The llama.cpp release the app is tested with, and the commit that tag must point at.
-TAG="b12503"
-COMMIT="4577932fab595eaa8b27ad71734d5de1f3c07d8c"
+TAG="b13358"
+COMMIT="08c00f2becc85024ef5cb4d705e402bf9a65b0a0"
 
 # The folder is named after the release and this script, so a change of the build options below builds anew.
 OPTIONS="$(shasum -a 256 "$0" | cut -c1-12)"

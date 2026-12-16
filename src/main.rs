@@ -161,6 +161,11 @@ struct App {
     builtin_found: Vec<builtin::Found>,
     builtin_found_rx: Option<Receiver<Vec<builtin::Found>>>,
     builtin_found_tried: bool,
+    /// Candidate model folders discovered on this Mac (one-click add in Settings), and the manual path input.
+    builtin_suggested: Vec<builtin::SuggestedDir>,
+    builtin_suggested_rx: Option<Receiver<Vec<builtin::SuggestedDir>>>,
+    builtin_suggested_tried: bool,
+    builtin_dir_input: String,
     /// Text being typed into the Claude model field; committed on Enter or when focus leaves.
     claude_model_edit: String,
     codex_models: Vec<codex::ModelInfo>,
@@ -220,6 +225,10 @@ impl App {
             builtin_found: Vec::new(),
             builtin_found_rx: None,
             builtin_found_tried: false,
+            builtin_suggested: Vec::new(),
+            builtin_suggested_rx: None,
+            builtin_suggested_tried: false,
+            builtin_dir_input: String::new(),
             claude_model_edit: String::new(),
             codex_models: Vec::new(),
             codex_models_rx: None,
@@ -437,17 +446,16 @@ impl App {
         }
     }
 
-    /// Looks for models on this Mac in the background: the search reads the folders of several tools.
+    /// Looks for models on this Mac in the background: the search reads default tool stores and any folders
+    /// the user added. Replacing any in-flight receiver ensures folder edits always trigger a fresh result.
     fn find_builtin_models(&mut self, ctx: &egui::Context) {
         self.builtin_found_tried = true;
-        if self.builtin_found_rx.is_some() {
-            return;
-        }
+        let extra_dirs = self.persisted.translate.builtin_model_dirs.clone();
         let (tx, rx) = mpsc::channel();
         self.builtin_found_rx = Some(rx);
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(builtin::discover());
+            let _ = tx.send(builtin::discover(&extra_dirs));
             ctx.request_repaint();
         });
     }
@@ -464,6 +472,56 @@ impl App {
             Err(mpsc::TryRecvError::Disconnected) => self.builtin_found_rx = None,
             Err(mpsc::TryRecvError::Empty) => {}
         }
+    }
+
+    fn find_builtin_suggested_dirs(&mut self, ctx: &egui::Context) {
+        self.builtin_suggested_tried = true;
+        let existing = self.persisted.translate.builtin_model_dirs.clone();
+        let (tx, rx) = mpsc::channel();
+        self.builtin_suggested_rx = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(builtin::suggest_dirs(&existing));
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_builtin_suggested_dirs(&mut self) {
+        let Some(rx) = &self.builtin_suggested_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(suggested) => {
+                self.builtin_suggested = suggested;
+                self.builtin_suggested_rx = None;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => self.builtin_suggested_rx = None,
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    /// Adds one or more folders to `builtin_model_dirs` (deduplicated) and refreshes the model list and suggestions.
+    fn add_builtin_model_dirs(&mut self, ctx: &egui::Context, incoming: impl IntoIterator<Item = std::path::PathBuf>) -> bool {
+        let dirs = &mut self.persisted.translate.builtin_model_dirs;
+        let mut added = false;
+        for dir in incoming {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let canonical = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+            let exists = dirs
+                .iter()
+                .any(|existing| existing.canonicalize().unwrap_or_else(|_| existing.clone()) == canonical);
+            if !exists {
+                dirs.push(dir);
+                added = true;
+            }
+        }
+        if added {
+            self.find_builtin_models(ctx);
+            self.find_builtin_suggested_dirs(ctx);
+        }
+        added
     }
 
     /// Starts downloading the built-in engine's model in the background.
@@ -525,7 +583,7 @@ impl App {
             return;
         }
         let chosen = self.persisted.translate.builtin_model.clone();
-        match builtin::model(chosen.as_deref()) {
+        match builtin::model(chosen.as_deref(), &self.persisted.translate.builtin_model_dirs) {
             Ok(path) => {
                 ui.colored_label(APP_SHELL_WEAK_TEXT, format!("{}: {}", tr(lang, "モデル", "Model"), history::display_dir(&path)));
             }
@@ -554,64 +612,187 @@ impl App {
         }
     }
 
-    /// The built-in engine's part of the settings: its model, the other models found on this Mac, choosing a
-    /// GGUF file by hand, freeing its memory.
+    /// Model drop-down for the built-in engine in the top bar: compact filename while closed, full source and
+    /// size in the menu.
+    fn builtin_model_picker(&mut self, ui: &mut egui::Ui, id_salt: &str) {
+        let lang = self.lang;
+        let t = &mut self.persisted.translate;
+        let recommended = format!("{}（{}）", builtin::RECOMMENDED.file, tr(lang, "推奨", "recommended"));
+        let entry = |found: &builtin::Found| format!("{}（{:.1} GB）", found.label, found.size as f64 / 1e9);
+        let selected = match &t.builtin_model {
+            None => recommended.clone(),
+            Some(path) => path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        };
+        egui::ComboBox::from_id_salt(id_salt)
+            .selected_text(selected)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut t.builtin_model, None, recommended);
+                for found in &self.builtin_found {
+                    ui.selectable_value(&mut t.builtin_model, Some(found.path.clone()), entry(found));
+                }
+            })
+            .response
+            .on_hover_text(tr(
+                lang,
+                "内蔵エンジンで使うモデルを選ぶ（モデルの置き場フォルダは「設定」で追加できる）",
+                "Choose the model for the built-in engine (add model folders in Settings)",
+            ));
+    }
+
+    /// The built-in engine's part of the settings: where to look for GGUF models (manual path entry, folder picker,
+    /// and one-click candidate folders), refreshing the model list, and freeing memory. Selecting the model itself
+    /// happens in the top bar, just like Ollama/Codex.
     fn builtin_settings(&mut self, ui: &mut egui::Ui) {
         let lang = self.lang;
+        if !self.builtin_suggested_tried {
+            self.find_builtin_suggested_dirs(ui.ctx());
+        }
         self.builtin_model_row(ui);
-        ui.horizontal_wrapped(|ui| {
-            let t = &mut self.persisted.translate;
-            let recommended = format!("{}（{}）", builtin::RECOMMENDED.file, tr(lang, "推奨", "recommended"));
-            let entry = |found: &builtin::Found| format!("{}（{:.1} GB）", found.label, found.size as f64 / 1e9);
-            let selected = match &t.builtin_model {
-                None => recommended.clone(),
-                Some(path) => match self.builtin_found.iter().find(|found| &found.path == path) {
-                    Some(found) => entry(found),
-                    None => path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-                },
-            };
-            egui::ComboBox::from_id_salt("builtin-model")
-                .selected_text(selected)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut t.builtin_model, None, recommended);
-                    for found in &self.builtin_found {
-                        ui.selectable_value(&mut t.builtin_model, Some(found.path.clone()), entry(found));
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new(tr(lang, "モデルを探すフォルダ", "Model folders")).strong());
+        if self.persisted.translate.builtin_model_dirs.is_empty() {
+            ui.colored_label(
+                APP_SHELL_WEAK_TEXT,
+                tr(
+                    lang,
+                    "追加フォルダなし（このアプリ・Hugging Face・Ollama・LM Studio・llama.cpp の既定フォルダを探索）",
+                    "No extra folders (searching this app, Hugging Face, Ollama, LM Studio and llama.cpp defaults)",
+                ),
+            );
+        } else {
+            let mut remove_index = None;
+            for (index, dir) in self.persisted.translate.builtin_model_dirs.iter().enumerate() {
+                ui.horizontal_wrapped(|ui| {
+                    let shown = history::display_dir(dir);
+                    if dir.is_dir() {
+                        ui.label(shown);
+                    } else {
+                        ui.colored_label(
+                            ERROR_RED,
+                            format!("{shown} {}", tr(lang, "（フォルダが見つかりません）", "(folder not found)")),
+                        );
                     }
-                })
-                .response
+                    if ui.small_button(tr(lang, "削除", "Remove")).clicked() {
+                        remove_index = Some(index);
+                    }
+                });
+            }
+            if let Some(index) = remove_index {
+                self.persisted.translate.builtin_model_dirs.remove(index);
+                self.find_builtin_models(ui.ctx());
+                self.find_builtin_suggested_dirs(ui.ctx());
+            }
+        }
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            let field = ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.builtin_dir_input)
+                        .desired_width(280.0)
+                        .hint_text(tr(lang, "~/Models などフォルダのパスを入力", "Enter folder path (e.g. ~/Models)")),
+                )
                 .on_hover_text(tr(
                     lang,
-                    "推奨モデルと、この Mac で見つかった GGUF（Ollama、LM Studio、Hugging Face のキャッシュなど）",
-                    "The recommended model and the GGUF files found on this Mac (Ollama, LM Studio, the Hugging Face cache and so on)",
+                    "GGUF を置いているフォルダのパスを手入力して追加（~ が使える・Enter で追加）",
+                    "Type or paste a folder path holding GGUF models (~ supported; press Enter to add)",
                 ));
-            if ui.button(tr(lang, "探し直す", "Search again")).clicked() {
-                self.find_builtin_models(ui.ctx());
+            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let add_clicked = ui.button(tr(lang, "追加", "Add")).clicked();
+            if enter || add_clicked {
+                let raw = self.builtin_dir_input.trim().to_string();
+                if !raw.is_empty() {
+                    let path = builtin::expand_tilde(&raw);
+                    self.add_builtin_model_dirs(ui.ctx(), [path]);
+                    self.builtin_dir_input.clear();
+                }
             }
             if ui
-                .button(tr(lang, "GGUF ファイルを選ぶ…", "Choose a GGUF file…"))
+                .button(tr(lang, "フォルダを選ぶ…", "Browse…"))
                 .on_hover_text(tr(
                     lang,
-                    "一覧に出ない場所にある GGUF を、ファイルを指定して使う",
-                    "Use a GGUF file that is somewhere the list does not cover",
+                    "ダイアログからフォルダを追加する（複数選択可・サブフォルダも読み取り専用で探索）",
+                    "Pick one or more folders via dialog (scanned recursively, read-only)",
                 ))
                 .clicked()
             {
-                let title = tr(lang, "内蔵エンジンのモデル", "Model for the built-in engine");
-                if let Some(file) = rfd::FileDialog::new().set_title(title).add_filter("GGUF", &["gguf"]).pick_file() {
-                    self.persisted.translate.builtin_model = Some(file);
+                let title = tr(lang, "モデルを探すフォルダを選ぶ", "Choose model folders");
+                if let Some(picked) = rfd::FileDialog::new().set_title(title).pick_folders() {
+                    self.add_builtin_model_dirs(ui.ctx(), picked);
                 }
+            }
+        });
+        // One-click candidate buttons: first auto-detected GGUF folders, then common generic folders not yet added.
+        let existing_canon: Vec<std::path::PathBuf> = self
+            .persisted
+            .translate
+            .builtin_model_dirs
+            .iter()
+            .map(|d| d.canonicalize().unwrap_or_else(|_| d.clone()))
+            .collect();
+        let detected: Vec<builtin::SuggestedDir> = self
+            .builtin_suggested
+            .iter()
+            .filter(|s| {
+                let c = s.path.canonicalize().unwrap_or_else(|_| s.path.clone());
+                !existing_canon.contains(&c)
+            })
+            .cloned()
+            .collect();
+        let presets: Vec<std::path::PathBuf> = builtin::common_dir_presets()
+            .into_iter()
+            .filter(|p| {
+                let c = p.canonicalize().unwrap_or_else(|_| p.clone());
+                !existing_canon.contains(&c)
+                    && !detected.iter().any(|s| s.path.canonicalize().unwrap_or_else(|_| s.path.clone()) == c)
+            })
+            .collect();
+        if !detected.is_empty() || !presets.is_empty() {
+            ui.add_space(4.0);
+            ui.colored_label(
+                APP_SHELL_WEAK_TEXT,
+                tr(lang, "候補から追加（クリックで登録）", "Suggested folders (click to add)"),
+            );
+            let mut to_add = None;
+            ui.horizontal_wrapped(|ui| {
+                for item in &detected {
+                    let shown = history::display_dir(&item.path);
+                    let label = match lang {
+                        AppShellLanguage::Japanese => format!("＋ {shown}（{} 件）", item.count),
+                        AppShellLanguage::English => format!("+ {shown} ({})", item.count),
+                    };
+                    if ui.small_button(label).clicked() {
+                        to_add = Some(item.path.clone());
+                    }
+                }
+                for preset in &presets {
+                    let label = format!("＋ {}", history::display_dir(preset));
+                    if ui.small_button(label).clicked() {
+                        to_add = Some(preset.clone());
+                    }
+                }
+            });
+            if let Some(dir) = to_add {
+                self.add_builtin_model_dirs(ui.ctx(), [dir]);
+            }
+        }
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui.button(tr(lang, "モデル一覧を更新", "Refresh models")).clicked() {
+                self.find_builtin_models(ui.ctx());
+                self.find_builtin_suggested_dirs(ui.ctx());
             }
             if ui.button(tr(lang, "メモリ解放", "Free memory")).clicked() {
                 builtin::release();
                 self.notice = Some(tr(lang, "内蔵エンジンのモデルをメモリから解放した", "Freed the built-in engine's model from memory").into());
             }
         });
+        ui.add_space(4.0);
         ui.colored_label(
             APP_SHELL_WEAK_TEXT,
             tr(
                 lang,
-                "内蔵エンジンは、アプリに入っている llama.cpp でモデルを動かす。推奨モデルは、このアプリ・Hugging Face・Ollama・LM Studio のどこかにあれば、それを使う。一覧のほかのモデルは、動くかどうかも訳の質も確かめていない（Ollama 独自の形式のものは、読み込めないことがある）。メモリ解放のあとは、次に訳すとき読み込み直す",
-                "The built-in engine runs the model with the llama.cpp inside the app. The recommended model is used from wherever this app, Hugging Face, Ollama or LM Studio keeps it. The other models in the list are untested, for loading and for quality (some in Ollama's own format do not load). After freeing memory, the model loads again for the next line",
+                "ここで登録したフォルダと既定の置き場（このアプリ・Hugging Face・Ollama・LM Studio・llama.cpp）から GGUF を読み取り専用で探し、上のモデル一覧に並べる。メモリ解放のあとは、次に訳すとき読み込み直す",
+                "GGUF files are searched read-only in the folders added here and the default locations (this app, Hugging Face, Ollama, LM Studio, llama.cpp), then listed in the model menu at the top. After freeing memory, the model loads again for the next line",
             ),
         );
     }
@@ -769,6 +950,7 @@ impl App {
         self.poll_notices();
         self.poll_builtin_download(ui.ctx());
         self.poll_builtin_models();
+        self.poll_builtin_suggested_dirs();
         let engine = self.persisted.translate.engine;
         if engine == Engine::Builtin && !self.builtin_found_tried {
             self.find_builtin_models(ui.ctx());
@@ -857,7 +1039,12 @@ impl App {
         }
         // The built-in engine needs the user only while it has no model: to start the download, or to follow it.
         let builtin_needs_model = engine == Engine::Builtin
-            && (self.builtin_download.is_some() || builtin::model(self.persisted.translate.builtin_model.as_deref()).is_err());
+            && (self.builtin_download.is_some()
+                || builtin::model(
+                    self.persisted.translate.builtin_model.as_deref(),
+                    &self.persisted.translate.builtin_model_dirs,
+                )
+                .is_err());
         if builtin_needs_model && !self.settings_open {
             self.builtin_model_row(ui);
         }
@@ -928,11 +1115,7 @@ impl App {
                 });
             }
             Engine::Builtin => {
-                let name = match &t.builtin_model {
-                    Some(path) => path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-                    None => builtin::RECOMMENDED.file.to_string(),
-                };
-                ui.colored_label(APP_SHELL_WEAK_TEXT, name);
+                self.builtin_model_picker(ui, "builtin-model-top");
             }
             Engine::Claude => {
                 let label = translate::CLAUDE_MODELS
@@ -990,6 +1173,7 @@ impl App {
         let changed = t.engine != before.engine
             || t.ollama_model != before.ollama_model
             || t.builtin_model != before.builtin_model
+            || t.builtin_model_dirs != before.builtin_model_dirs
             || t.claude_model != before.claude_model
             || t.codex_model != before.codex_model
             || t.codex_effort != before.codex_effort
